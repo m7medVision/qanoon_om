@@ -135,6 +135,47 @@ class DocumentBuilder:
                 return value
         return None
 
+    def _extract_anchor_href_by_class(
+        self, html_content: Optional[str], class_name: str
+    ) -> Optional[str]:
+        if not html_content:
+            return None
+
+        tree = etree.HTML(html_content, parser=etree.HTMLParser(encoding="utf-8"))
+        if tree is None:
+            return None
+
+        hrefs = tree.xpath(
+            "//a[contains(concat(' ', normalize-space(@class), ' '), $cls)]/@href",
+            cls=f" {class_name} ",
+        )
+        if hrefs:
+            return str(hrefs[0])
+
+        return None
+
+    def _extract_pdf_href_from_content(
+        self, html_content: Optional[str]
+    ) -> Optional[str]:
+        pdf_link = self._extract_anchor_href_by_class(html_content, "pdf-link")
+        if pdf_link:
+            return pdf_link
+
+        if not html_content:
+            return None
+
+        tree = etree.HTML(html_content, parser=etree.HTMLParser(encoding="utf-8"))
+        if tree is None:
+            return None
+
+        hrefs = tree.xpath(
+            "//a[contains(translate(@href, 'PDF', 'pdf'), '.pdf')]/@href"
+        )
+        if hrefs:
+            return str(hrefs[0])
+
+        return None
+
     def build(
         self,
         post: dict[str, Any],
@@ -143,6 +184,12 @@ class DocumentBuilder:
     ) -> Document:
         pdf_url = self._get_first_value(post, self._PDF_URL_PATHS)
         english_url = self._get_first_value(post, self._ENGLISH_URL_PATHS)
+        content = self._get_rendered_value(post.get("content"))
+
+        if not pdf_url:
+            pdf_url = self._extract_pdf_href_from_content(content)
+        if not english_url:
+            english_url = self._extract_anchor_href_by_class(content, "decree-link")
 
         if pdf_url:
             pdf_url = url_normalizer.normalize(pdf_url)
@@ -150,7 +197,6 @@ class DocumentBuilder:
             english_url = url_normalizer.normalize(english_url)
 
         title = self._get_rendered_value(post.get("title")) or "Unknown"
-        content = self._get_rendered_value(post.get("content"))
 
         sections = self._content_parser.parse(content)
         sections_data = [

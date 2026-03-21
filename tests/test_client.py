@@ -51,6 +51,7 @@ class TestDocumentBuilder:
         builder = DocumentBuilder()
         rendered_content = (
             '<p><a class="pdf-link" href="http://data.qanoon.om/ar/rd/2018/2018-007.pdf">تحميل</a></p>'
+            '<p><a class="decree-link" href="https://decree.om/2018/rd20180007/">English</a></p>'
             "<p>النص</p>"
         )
         document = builder.build(
@@ -68,8 +69,8 @@ class TestDocumentBuilder:
 
         assert document.title == "مرسوم <strong>سلطاني</strong>"
         assert document.content == rendered_content
-        assert document.pdf_url is None
-        assert document.english_url is None
+        assert document.pdf_url == "https://data.qanoon.om/ar/rd/2018/2018-007.pdf"
+        assert document.english_url == "https://decree.om/2018/rd20180007/"
 
     def test_build_uses_explicit_api_url_fields(self):
         builder = DocumentBuilder()
