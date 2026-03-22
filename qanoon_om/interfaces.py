@@ -24,6 +24,10 @@ class HTTPResponse(ABC):
     def get_header(self, name: str, default: Any = None) -> Any:
         pass
 
+    @abstractmethod
+    def read_bytes(self) -> bytes:
+        pass
+
 
 class HTTPClient(ABC):
     timeout: int

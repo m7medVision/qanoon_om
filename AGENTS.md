@@ -48,3 +48,8 @@ uv run python mcp_server.py
 Before completing any task, verify:
 1. All tests pass: `uv run pytest tests/`
 2. Python syntax is valid: `uv run python -m py_compile <file>`
+
+### Code Organization
+
+- Prefer splitting non-trivial features across multiple focused files instead of growing a single large module.
+- Keep each file centered on one responsibility so the code stays simpler to review, test, and maintain.

@@ -1,7 +1,17 @@
+import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
+
 from qanoon_om import HTTPClient, HTTPResponse, QanoonOMClient, create_client
-from qanoon_om.client import BaseURLNormalizer, DocumentBuilder, ISODateParser
+from qanoon_om.client import (
+    ContentParser,
+    MAX_PDF_FILENAME_BYTES,
+    BaseURLNormalizer,
+    DocumentBuilder,
+    ISODateParser,
+    build_pdf_filename,
+)
 
 
 def make_response(payload, headers=None):
@@ -25,6 +35,11 @@ class FakeHTTPResponse(HTTPResponse):
 
     def get_header(self, name, default=None):
         return self._headers.get(name, default)
+
+    def read_bytes(self):
+        if isinstance(self._payload, bytes):
+            return self._payload
+        return b""
 
 
 class FakeHTTPClient(HTTPClient):
@@ -101,6 +116,20 @@ class TestBaseURLNormalizer:
         assert normalizer.normalize("http://qanoon.om/p/2018/rd2018007/") == (
             "https://qanoon.om/p/2018/rd2018007/"
         )
+
+
+class TestContentParser:
+    def test_parse_keeps_text_around_links_in_paragraphs(self):
+        parser = ContentParser()
+
+        sections = parser.parse(
+            "<h3>Section</h3><p>Prefix <a href='https://example.com'>Link</a> suffix</p>"
+        )
+
+        assert len(sections) == 1
+        assert len(sections[0].items) == 1
+        assert sections[0].items[0].text == "Prefix Link suffix"
+        assert sections[0].items[0].url == "https://example.com"
 
 
 class TestSearch:
@@ -233,11 +262,91 @@ class TestContextManager:
             assert not client.client.is_closed
 
 
+class TestClientConfiguration:
+    async def test_init_accepts_timeout_keyword(self):
+        client = QanoonOMClient(timeout=45)
+
+        assert client.timeout == 45
+
+        await client.close()
+
+
 class TestClose:
     async def test_close(self):
         client = QanoonOMClient()
         await client.close()
         assert client.client.is_closed
+
+
+class TestDownloadPDF:
+    async def test_download_pdf_returns_timeout_error(self, tmp_path):
+        client = QanoonOMClient()
+        get_mock = AsyncMock(side_effect=httpx.ReadTimeout("timed out"))
+
+        with patch.object(client.client, "get", new=get_mock):
+            result = await client.download_pdf(
+                "https://data.qanoon.om/test.pdf",
+                tmp_path / "test.pdf",
+                delay=0,
+                timeout=3.0,
+            )
+
+        assert result.success is False
+        assert result.error_message == "timeout after 3.0s"
+        assert not (tmp_path / "test.pdf").exists()
+
+    async def test_download_pdf_times_out_during_file_write(self, tmp_path):
+        client = QanoonOMClient()
+
+        async def slow_to_thread(*args, **kwargs):
+            await asyncio.sleep(0.3)
+
+        with (
+            patch.object(
+                client, "_fetch_pdf_content", new=AsyncMock(return_value=b"pdf")
+            ),
+            patch("qanoon_om.client.asyncio.to_thread", new=slow_to_thread),
+        ):
+            result = await client.download_pdf(
+                "https://data.qanoon.om/test.pdf",
+                tmp_path / "test.pdf",
+                delay=0,
+                timeout=0.2,
+            )
+
+        assert result.success is False
+        assert result.error_message == "timeout after 0.2s"
+        assert not (tmp_path / "test.pdf").exists()
+
+
+class TestIteration:
+    async def test_iter_all_posts_uses_custom_per_page_for_pagination(self):
+        client = QanoonOMClient()
+        get_total_pages = AsyncMock(return_value=2)
+        get_posts_page = AsyncMock(side_effect=[[{"id": 1}], [{"id": 2}]])
+
+        with (
+            patch.object(client, "get_total_pages", new=get_total_pages),
+            patch.object(client, "get_posts_page", new=get_posts_page),
+        ):
+            posts = [post async for post in client.iter_all_posts(per_page=25, delay=0)]
+
+        get_total_pages.assert_awaited_once_with(per_page=25)
+        assert get_posts_page.await_args_list[0].args == (1, 25)
+        assert get_posts_page.await_args_list[1].args == (2, 25)
+        assert posts == [{"id": 1}, {"id": 2}]
+
+        await client.close()
+
+
+class TestFilenameBuilder:
+    def test_build_pdf_filename_limits_utf8_bytes(self):
+        long_title = "مرسوم سلطاني " * 80
+
+        filename = build_pdf_filename(long_title, 62)
+
+        assert filename.endswith("_62.pdf")
+        assert len(filename.encode("utf-8")) <= MAX_PDF_FILENAME_BYTES
 
 
 class TestFactoryFunctions:

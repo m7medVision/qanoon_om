@@ -1,319 +1,32 @@
-import re
-from dataclasses import dataclass, field
-from datetime import datetime
-from typing import Any, List, Optional
-from urllib.parse import urljoin
+from __future__ import annotations
 
-import httpx
-from lxml import etree
+import asyncio
+import logging
+import time
+from pathlib import Path
+from typing import Any, AsyncIterator, Optional
 
+from .client_documents import DocumentBuilder
+from .client_http import (
+    BaseURLNormalizer,
+    HttpxHTTPClient,
+    HttpxHTTPResponse,
+    ISODateParser,
+)
+from .client_parsing import ContentParser, ContentSection, SectionItem
+from .client_utils import (
+    DownloadResult,
+    MAX_PDF_FILENAME_BYTES,
+    build_pdf_filename,
+    describe_download_error,
+    sanitize_filename_fragment,
+    truncate_utf8,
+)
 from .interfaces import DateParser, HTTPClient, HTTPResponse, URLNormalizer
 from .models import Document, SearchResult
+from .progress_logger import ProgressLogger
 
-
-class BaseURLNormalizer(URLNormalizer):
-    def __init__(self, base_url: str = "https://qanoon.om"):
-        self.base_url = base_url
-
-    def normalize(self, url: str) -> str:
-        if not url:
-            return ""
-        normalized = urljoin(self.base_url, url)
-        if normalized.startswith("http://"):
-            return "https://" + normalized[len("http://") :]
-        return normalized
-
-
-class ISODateParser(DateParser):
-    def parse(self, value: Optional[str]) -> Optional[datetime]:
-        if not value:
-            return None
-        try:
-            return datetime.fromisoformat(value.replace("Z", "+00:00"))
-        except ValueError:
-            return None
-
-
-class HttpxHTTPResponse(HTTPResponse):
-    def __init__(self, response: httpx.Response):
-        self._response = response
-
-    def json(self) -> Any:
-        return self._response.json()
-
-    def get_header(self, name: str, default: Any = None) -> Any:
-        return self._response.headers.get(name, default)
-
-
-class HttpxHTTPClient(HTTPClient):
-    def __init__(self, timeout: int = 30):
-        self.timeout = timeout
-        self._client = httpx.AsyncClient(
-            headers={
-                "User-Agent": "Mozilla/5.0 (compatible; QanoonOMClient/1.0)",
-                "Accept-Language": "ar-SA,ar;q=0.9",
-            },
-            timeout=timeout,
-            follow_redirects=True,
-        )
-
-    @property
-    def is_closed(self) -> bool:
-        return self._client.is_closed
-
-    async def get(self, url: str, **kwargs: Any) -> HTTPResponse:
-        response = await self._client.get(url, **kwargs)
-        response.raise_for_status()
-        return HttpxHTTPResponse(response)
-
-    async def close(self) -> None:
-        await self._client.aclose()
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *args):
-        await self.close()
-
-
-class DocumentBuilder:
-    _PDF_URL_PATHS = (
-        ("pdf_url",),
-        ("pdfUrl",),
-        ("acf", "pdf_url"),
-        ("acf", "pdfUrl"),
-        ("meta", "pdf_url"),
-        ("meta", "pdfUrl"),
-    )
-    _ENGLISH_URL_PATHS = (
-        ("english_url",),
-        ("englishUrl",),
-        ("decree_url",),
-        ("decreeUrl",),
-        ("acf", "english_url"),
-        ("acf", "englishUrl"),
-        ("acf", "decree_url"),
-        ("acf", "decreeUrl"),
-        ("meta", "english_url"),
-        ("meta", "englishUrl"),
-        ("meta", "decree_url"),
-        ("meta", "decreeUrl"),
-    )
-
-    def __init__(self, content_parser: Optional[ContentParser] = None):
-        self._content_parser = content_parser or ContentParser()
-
-    def _get_rendered_value(self, value: Any) -> Optional[str]:
-        if isinstance(value, dict):
-            rendered = value.get("rendered")
-            return str(rendered) if rendered else None
-        if value:
-            return str(value)
-        return None
-
-    def _get_nested_value(
-        self, data: dict[str, Any], path: tuple[str, ...]
-    ) -> Optional[str]:
-        current: Any = data
-        for key in path:
-            if not isinstance(current, dict):
-                return None
-            current = current.get(key)
-            if current is None:
-                return None
-
-        if current:
-            return str(current)
-        return None
-
-    def _get_first_value(
-        self, data: dict[str, Any], paths: tuple[tuple[str, ...], ...]
-    ) -> Optional[str]:
-        for path in paths:
-            value = self._get_nested_value(data, path)
-            if value:
-                return value
-        return None
-
-    def _extract_anchor_href_by_class(
-        self, html_content: Optional[str], class_name: str
-    ) -> Optional[str]:
-        if not html_content:
-            return None
-
-        tree = etree.HTML(html_content, parser=etree.HTMLParser(encoding="utf-8"))
-        if tree is None:
-            return None
-
-        hrefs = tree.xpath(
-            "//a[contains(concat(' ', normalize-space(@class), ' '), $cls)]/@href",
-            cls=f" {class_name} ",
-        )
-        if hrefs:
-            return str(hrefs[0])
-
-        return None
-
-    def _extract_pdf_href_from_content(
-        self, html_content: Optional[str]
-    ) -> Optional[str]:
-        pdf_link = self._extract_anchor_href_by_class(html_content, "pdf-link")
-        if pdf_link:
-            return pdf_link
-
-        if not html_content:
-            return None
-
-        tree = etree.HTML(html_content, parser=etree.HTMLParser(encoding="utf-8"))
-        if tree is None:
-            return None
-
-        hrefs = tree.xpath(
-            "//a[contains(translate(@href, 'PDF', 'pdf'), '.pdf')]/@href"
-        )
-        if hrefs:
-            return str(hrefs[0])
-
-        return None
-
-    def build(
-        self,
-        post: dict[str, Any],
-        url_normalizer: URLNormalizer,
-        date_parser: DateParser,
-    ) -> Document:
-        pdf_url = self._get_first_value(post, self._PDF_URL_PATHS)
-        english_url = self._get_first_value(post, self._ENGLISH_URL_PATHS)
-        content = self._get_rendered_value(post.get("content"))
-
-        if not pdf_url:
-            pdf_url = self._extract_pdf_href_from_content(content)
-        if not english_url:
-            english_url = self._extract_anchor_href_by_class(content, "decree-link")
-
-        if pdf_url:
-            pdf_url = url_normalizer.normalize(pdf_url)
-        if english_url:
-            english_url = url_normalizer.normalize(english_url)
-
-        title = self._get_rendered_value(post.get("title")) or "Unknown"
-
-        sections = self._content_parser.parse(content)
-        sections_data = [
-            {
-                "title": s.title,
-                "items": [
-                    {"text": i.text, "url": i.url} for i in s.items if i.text or i.url
-                ],
-            }
-            for s in sections
-            if s.items
-        ]
-
-        return Document(
-            id=post.get("slug") or str(post.get("id", "")),
-            title=title,
-            url=url_normalizer.normalize(post.get("link", "")),
-            document_type="document",
-            published_date=date_parser.parse(post.get("date") or post.get("date_gmt")),
-            content=content,
-            pdf_url=pdf_url,
-            english_url=english_url,
-            metadata={"wp_id": post.get("id"), "sections": sections_data},
-        )
-
-
-@dataclass
-class SectionItem:
-    text: Optional[str] = None
-    url: Optional[str] = None
-
-
-@dataclass
-class ContentSection:
-    title: str
-    items: List[SectionItem] = field(default_factory=list)
-
-
-class ContentParser:
-    _LINK_PATTERN = re.compile(r'<a[^>]+href="([^"]+)"[^>]*>(.*?)</a>', re.DOTALL)
-    _MORE_PATTERN = re.compile(r"<!--more-->")
-
-    def parse(self, html_content: Optional[str]) -> List[ContentSection]:
-        if not html_content:
-            return []
-
-        html_content = self._MORE_PATTERN.sub(
-            "<hr class='more-separator'/>", html_content
-        )
-        sections: List[ContentSection] = []
-        tree = etree.HTML(html_content, parser=etree.HTMLParser(encoding="utf-8"))
-
-        if tree is None:
-            return []
-
-        for h3_element in tree.xpath("//h3"):
-            section_title = "".join(h3_element.itertext()).strip()
-            if not section_title:
-                continue
-
-            items: List[SectionItem] = []
-            for sibling in h3_element.itersiblings():
-                if sibling.tag == "h3":
-                    break
-                if sibling.tag == "p":
-                    item = self._parse_p_element(sibling)
-                    if item:
-                        items.append(item)
-                elif sibling.tag == "ul":
-                    for li in sibling.xpath(".//li"):
-                        li_item = self._parse_li_element(li)
-                        if li_item:
-                            items.append(li_item)
-
-            sections.append(ContentSection(title=section_title, items=items))
-
-        return sections
-
-    def _parse_p_element(self, p_element: etree._Element) -> Optional[SectionItem]:
-        text_parts: List[str] = []
-        url: Optional[str] = None
-
-        for child in p_element:
-            if child.tag == "a":
-                if url is None:
-                    url = child.get("href")
-                text_parts.append("".join(child.itertext()).strip())
-            elif child.tag is etree.Comment:
-                continue
-            else:
-                text_parts.append("".join(child.itertext()).strip())
-
-        text = "".join(text_parts).strip()
-        direct_text = "".join(p_element.itertext()).strip()
-        if not text and direct_text:
-            match = self._LINK_PATTERN.search(
-                etree.tostring(p_element, encoding="unicode")
-            )
-            if match:
-                return SectionItem(text=match.group(2).strip(), url=match.group(1))
-            return SectionItem(text=direct_text, url=url)
-        elif text or direct_text:
-            return SectionItem(text=text or direct_text, url=url)
-        return None
-
-    def _parse_li_element(self, li_element: etree._Element) -> Optional[SectionItem]:
-        link = li_element.find(".//a")
-        if link is not None:
-            url = link.get("href")
-            text = "".join(link.itertext()).strip()
-            if not text:
-                text = "".join(li_element.itertext()).strip()
-            return SectionItem(text=text, url=url)
-        text = "".join(li_element.itertext()).strip()
-        if text:
-            return SectionItem(text=text, url=None)
-        return None
+logger = logging.getLogger(__name__)
 
 
 class QanoonOMClient:
@@ -327,18 +40,19 @@ class QanoonOMClient:
         http_client: Optional[HTTPClient] = None,
         url_normalizer: Optional[URLNormalizer] = None,
         date_parser: Optional[DateParser] = None,
+        timeout: int = 30,
     ):
-        self._http_client = http_client or HttpxHTTPClient()
+        self._http_client = http_client or HttpxHTTPClient(timeout=timeout)
         self._url_normalizer = url_normalizer or BaseURLNormalizer()
         self._date_parser = date_parser or ISODateParser()
         self._document_builder = DocumentBuilder()
 
     @property
-    def client(self):
+    def client(self) -> HTTPClient:
         return self._http_client
 
     @property
-    def timeout(self):
+    def timeout(self) -> int:
         return self._http_client.timeout
 
     async def _get_json(self, url: str, **kwargs: Any) -> tuple[Any, HTTPResponse]:
@@ -393,15 +107,178 @@ class QanoonOMClient:
             posts[0], self._url_normalizer, self._date_parser
         )
 
-    async def close(self):
+    async def close(self) -> None:
         await self._http_client.close()
 
-    async def __aenter__(self):
+    async def __aenter__(self) -> "QanoonOMClient":
         return self
 
-    async def __aexit__(self, *args):
+    async def __aexit__(self, *args: object) -> None:
         await self.close()
+
+    async def get_total_posts(self) -> int:
+        _, response = await self._get_json(
+            self.POSTS_URL,
+            params={"_fields": "id", "per_page": 1},
+        )
+        return int(response.get_header("X-WP-Total", 0))
+
+    async def get_total_pages(self, per_page: int = 100) -> int:
+        total = await self.get_total_posts()
+        return (total + per_page - 1) // per_page  # Ceiling division
+
+    async def get_posts_page(
+        self, page: int, per_page: int = 100
+    ) -> list[dict[str, Any]]:
+        posts, _ = await self._get_posts(page=page, per_page=per_page)
+        return posts
+
+    async def iter_all_posts(
+        self, per_page: int = 100, delay: float = 0.5
+    ) -> AsyncIterator[dict[str, Any]]:
+        total_pages = await self.get_total_pages(per_page=per_page)
+
+        for page in range(1, total_pages + 1):
+            posts = await self.get_posts_page(page, per_page)
+            for post in posts:
+                yield post
+
+            if page < total_pages and delay > 0:
+                await asyncio.sleep(delay)
+
+    async def iter_all_documents(
+        self, per_page: int = 100, delay: float = 0.5
+    ) -> AsyncIterator[Document]:
+        async for post in self.iter_all_posts(per_page, delay):
+            yield self._document_builder.build(
+                post, self._url_normalizer, self._date_parser
+            )
+
+    async def iter_documents_with_pdfs(
+        self, per_page: int = 100, delay: float = 0.5
+    ) -> AsyncIterator[Document]:
+        async for doc in self.iter_all_documents(per_page, delay):
+            if doc.pdf_url:
+                yield doc
+
+    async def download_pdf(
+        self,
+        pdf_url: str,
+        destination: Path,
+        delay: float = 0.5,
+        timeout: Optional[float] = None,
+    ) -> DownloadResult:
+        if delay > 0:
+            await asyncio.sleep(delay)
+
+        overall_timeout = timeout or float(self.timeout)
+
+        try:
+            await asyncio.wait_for(
+                self._download_pdf_file(pdf_url, destination),
+                timeout=overall_timeout,
+            )
+            return DownloadResult(success=True)
+        except Exception as error:
+            return DownloadResult(
+                success=False,
+                error_message=describe_download_error(error, overall_timeout),
+            )
+
+    async def _download_pdf_file(self, pdf_url: str, destination: Path) -> None:
+        content = await self._fetch_pdf_content(pdf_url)
+        await self._write_pdf_content(destination, content)
+
+    async def _fetch_pdf_content(self, pdf_url: str) -> bytes:
+        response = await self._http_client.get(pdf_url)
+        return response.read_bytes()
+
+    async def _write_pdf_content(self, destination: Path, content: bytes) -> None:
+        await asyncio.to_thread(destination.parent.mkdir, parents=True, exist_ok=True)
+        await asyncio.to_thread(destination.write_bytes, content)
+
+    async def scrape_pdfs_to_directory(
+        self,
+        output_dir: Path | str = Path("Omani_Qanoon"),
+        per_page: int = 100,
+        state: Any = None,
+        verbose: bool = False,
+        pdf_timeout: float = 15.0,
+    ) -> tuple[int, int]:
+        output_dir = Path(output_dir)
+        output_dir.mkdir(parents=True, exist_ok=True)
+
+        progress = ProgressLogger()
+        total_docs = await self.get_total_posts()
+        progress.start(total_docs)
+
+        successful = 0
+        failed = 0
+
+        async for doc in self.iter_all_documents(per_page, delay=0):
+            if not doc.pdf_url:
+                continue
+
+            post_id = doc.metadata.get("wp_id")
+            if post_id is None:
+                continue
+
+            if state and state.is_complete(post_id):
+                if verbose:
+                    logger.debug("Skipping completed post %d: %s", post_id, doc.title)
+                continue
+
+            filename = build_pdf_filename(doc.title, post_id)
+            destination = output_dir / filename
+
+            start_time = time.time()
+            result = await self.download_pdf(
+                doc.pdf_url,
+                destination,
+                delay=0,
+                timeout=pdf_timeout,
+            )
+            if result.success:
+                download_time = time.time() - start_time
+                progress.update(download_time)
+                successful += 1
+                if state:
+                    state.mark_complete(post_id, doc.pdf_url, filename)
+
+                status = progress.log_progress()
+                logger.info(status)
+            else:
+                failed += 1
+                error_message = result.error_message or "download failed"
+                logger.warning("Download failed for %s: %s", doc.pdf_url, error_message)
+                if state:
+                    state.mark_failed(post_id, doc.pdf_url, filename, error_message)
+
+        return successful, failed
+
+    def _sanitize_filename(self, title: str) -> str:
+        return sanitize_filename_fragment(title)
 
 
 def create_client(timeout: int = 30) -> QanoonOMClient:
     return QanoonOMClient(http_client=HttpxHTTPClient(timeout=timeout))
+
+
+__all__ = [
+    "BaseURLNormalizer",
+    "ContentParser",
+    "ContentSection",
+    "DocumentBuilder",
+    "DownloadResult",
+    "HttpxHTTPClient",
+    "HttpxHTTPResponse",
+    "ISODateParser",
+    "MAX_PDF_FILENAME_BYTES",
+    "QanoonOMClient",
+    "SectionItem",
+    "build_pdf_filename",
+    "create_client",
+    "describe_download_error",
+    "sanitize_filename_fragment",
+    "truncate_utf8",
+]
